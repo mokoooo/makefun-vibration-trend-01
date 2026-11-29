@@ -3,8 +3,15 @@
 Reads one JSON line {timestamps, values} per .in file in MAKEFUN_INPUT_DIR,
 writes {label, onset_time} per .out file in MAKEFUN_OUTPUT_DIR, same stem.
 All levels are compared in log10 space (scale-invariant).
+
+Output guarantee: every .out file is written with mode 0644, so the grader
+(which runs this entry as a different user against a pre-created output
+directory) can read it regardless of the process umask.
+Malformed input (non-JSON, missing keys, wrong types) is rejected before
+any output is written: the program prints "error: <file>: <reason>" to
+stderr and exits 1 with no traceback and no .out file produced.
 """
-import json, math, os
+import json, math, os, sys
 from statistics import median
 
 L10 = math.log10
@@ -304,20 +311,57 @@ def classify(t, v):
     return "no_change", None
 
 
+def _load_input(path):
+    """Parse and validate one .in file.
+
+    Returns (timestamps, values): non-empty, equal-length lists of
+    numbers. Raises ValueError/OSError on anything malformed, so the
+    caller can fail cleanly before writing any output.
+    """
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict):
+        raise ValueError("top-level value is not an object")
+    for key in ("timestamps", "values"):
+        if key not in d:
+            raise ValueError(f"missing key {key!r}")
+    t, v = d["timestamps"], d["values"]
+    for key, seq in (("timestamps", t), ("values", v)):
+        if not isinstance(seq, list) or not seq:
+            raise ValueError(f"{key} is not a non-empty list")
+        if any(isinstance(x, bool) or not isinstance(x, (int, float))
+               for x in seq):
+            raise ValueError(f"{key} contains a non-numeric value")
+    if len(t) != len(v):
+        raise ValueError("timestamps and values have different lengths")
+    return t, v
+
+
 def main():
     ind = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     outd = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(outd, exist_ok=True)
+    # Validate every input before writing any output: a malformed file
+    # fails cleanly with no .out file produced at all.
+    jobs = []
     for f in sorted(os.listdir(ind)):
         if not f.endswith(".in"):
             continue
-        with open(os.path.join(ind, f), encoding="utf-8") as fh:
-            d = json.load(fh)
-        label, onset = classify(d["timestamps"], d["values"])
+        try:
+            t, v = _load_input(os.path.join(ind, f))
+        except (OSError, ValueError) as exc:
+            print(f"error: {f}: {exc}", file=sys.stderr)
+            sys.exit(1)
+        jobs.append((f, classify(t, v)))
+    for f, (label, onset) in jobs:
         out = {"label": label, "onset_time": onset}
-        with open(os.path.join(outd, f[:-3] + ".out"), "w",
-                  encoding="utf-8") as fh:
+        path = os.path.join(outd, f[:-3] + ".out")
+        with open(path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(out) + "\n")
+        # The grader runs this entry as a different user against a
+        # pre-created output directory: force mode 0644 so the outputs
+        # are readable regardless of the process umask.
+        os.chmod(path, 0o644)
 
 
 if __name__ == "__main__":
